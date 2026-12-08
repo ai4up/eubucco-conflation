@@ -59,12 +59,6 @@ def conflate(
         new_data = deduplicate(new_data, tolerance=0.25)
         reference_data = conflate_pair(reference_data, new_data, h3_res, model_path, matching_path, mapping)
 
-        if mapping and 'filled_height' in reference_data.columns:
-            reference_data["filled_height"] = reference_data["filled_height"].replace({True: name})
-            reference_data["filled_age"] = reference_data["filled_age"].replace({True: name})
-            reference_data["filled_type"] = reference_data["filled_type"].replace({True: name})
-            reference_data["filled_residential_type"] = reference_data["filled_residential_type"].replace({True: name})
-
         if mapping and 'height_merged' in reference_data.columns:
             attr = ["height", "age", "type", "residential_type"]
             suffixes = ["source_ids", "merged", "confidence", "unit_iou", "unit_ioa"]
@@ -77,64 +71,6 @@ def conflate(
         reference_data = _generate_block_id(reference_data)
 
     reference_data.to_parquet(results_path)
-
-
-def conflate_gov_osm_msft(
-    region_id: str,
-    gov_dir: str,
-    osm_dir: str,
-    msft_dir: str,
-    matching_dir: str,
-    out_dir: str,
-    h3_res: int,
-    model_path: str,
-    db_version: str,
-) -> None:
-    model_path = Path(model_path)
-    out_dir = Path(out_dir)
-    matching_dir = Path(matching_dir)
-
-    out_dir.mkdir(parents=True, exist_ok=True)
-    out_path = out_dir / f"{region_id}.parquet"
-
-    if out_path.is_file():
-        logger.info(f"Conflated data already exists for {region_id}.")
-        return
-
-    matching_dir_osm = (matching_dir / "osm")
-    matching_dir_msft = (matching_dir / "msft")
-    matching_dir_osm.mkdir(parents=True, exist_ok=True)
-    matching_dir_msft.mkdir(parents=True, exist_ok=True)
-    matching_path_osm = matching_dir_osm / f"{region_id}.parquet"
-    matching_path_msft = matching_dir_msft / f"{region_id}.parquet"
-
-    gov_path = Path(gov_dir, f"{region_id}.parquet")
-    osm_path = Path(osm_dir, f"{region_id}.parquet")
-    msft_path = Path(msft_dir, f"{region_id}.parquet")
-
-    osm = gpd.read_parquet(osm_path).set_index("id")
-    msft = gpd.read_parquet(msft_path).set_index("id")
-
-    osm = deduplicate(osm, tolerance=0.25)
-    msft = deduplicate(msft, tolerance=0.25)
-
-    osm["dataset"] = "osm"
-    msft["dataset"] = "msft"
-
-    if gov_path.exists():
-        gov = gpd.read_parquet(gov_path).set_index("id")
-        gov["dataset"] = "gov"
-        gov = deduplicate(gov, tolerance=0.25)
-
-        logger.info(f"Conflating Gov, OSM and MSFT for {region_id}.")
-        conflated = conflate_pair(gov, osm, h3_res, model_path, matching_path_osm, attribute_mapping=True)
-        conflated = conflate_pair(conflated, msft, h3_res, model_path, matching_path_msft, attribute_mapping=False)
-    else:
-        logger.info(f"No government data found for {region_id}, conflating only OSM and MSFT.")
-        conflated = conflate_pair(osm, msft, h3_res, model_path, matching_path_msft, attribute_mapping=False)
-
-    conflated = _generate_unique_id(conflated, db_version)
-    conflated.to_parquet(out_path)
 
 
 def conflate_pair(
@@ -176,11 +112,6 @@ def conflate_pair(
         logger.info(f"Added age information during conflation stage: +{conflated_buildings['age_merged'].notna().sum()} ({conflated_buildings['age_merged'].notna().mean():.2%})")
         logger.info(f"Added type information during conflation stage: +{conflated_buildings['type_merged'].notna().sum()} ({conflated_buildings['type_merged'].notna().mean():.2%})")
         logger.info(f"Added residential type information during conflation stage: +{conflated_buildings['residential_type_merged'].notna().sum()} ({conflated_buildings['residential_type_merged'].notna().mean():.2%})")
-
-    if attribute_mapping and 'filled_height' in conflated_buildings.columns:
-        logger.info(f"Added height information during conflation stage: +{conflated_buildings['filled_height'].eq(True).sum()} ({conflated_buildings['filled_height'].eq(True).mean():.2%})")
-        logger.info(f"Added age information during conflation stage: +{conflated_buildings['filled_age'].eq(True).sum()} ({conflated_buildings['filled_age'].eq(True).mean():.2%})")
-        logger.info(f"Added type information during conflation stage: +{conflated_buildings['filled_type'].eq(True).sum()} ({conflated_buildings['filled_type'].eq(True).mean():.2%})")
 
     return conflated_buildings
 

@@ -44,8 +44,6 @@ def block_wise_merge(
     if attribute_mapping:
         matching_block_pairs = candidate_pairs[candidate_pairs["match"]][["block_id_existing", "block_id_new"]].drop_duplicates()
         existing_buildings["matching_confidence"] = existing_buildings["block_id"].map(_block_iou(existing_blocks, new_blocks, matching_block_pairs))
-        # existing_buildings = _fill_missing_attributes_blockwise(existing_buildings, new_buildings, matching_block_pairs)
-        # existing_buildings = _fill_missing_attributes_by_intersection(existing_buildings, new_buildings, matching_block_pairs)
         existing_buildings = _merge_attributes_by_intersection(existing_buildings, new_buildings, matching_block_pairs)
 
     # Block-wise spatial merge
@@ -54,134 +52,6 @@ def block_wise_merge(
     conflated = pd.concat([existing_buildings, non_matching])
 
     return conflated
-
-
-def _fill_missing_attributes_blockwise(gdf1: gpd.GeoDataFrame, gdf2: gpd.GeoDataFrame, matching_pairs: pd.DataFrame) -> gpd.GeoDataFrame:
-    """
-    Fills missing attributes of existing buildings with averages of matching new building blocks.
-    """
-    height_missings = gdf1["height"].isna()
-    age_missings = gdf1["age"].isna()
-    type_missings = gdf1["type"].isna()
-    res_type_missing = gdf1["residential_type"].isna()
-
-    # Ensure consistent schema of input datasets
-    if "residential_type" not in gdf2.columns:
-        gdf2["residential_type"] = pd.NA
-
-    matching = gdf2[gdf2["block_id"].isin(matching_pairs["block_id_new"])]
-    block_attributes = matching.groupby("block_id").agg({
-        "height": "mean",
-        "age": "mean",
-        "type": _most_frequent_category,
-        "residential_type": _most_frequent_category,
-    })
-
-    matched_block_attributes = matching_pairs.merge(
-        block_attributes,
-        left_on="block_id_new",
-        right_index=True,
-    ).groupby("block_id_existing").agg({
-        "height": "mean",
-        "age": "mean",
-        "type": _most_frequent_category,
-        "residential_type": _most_frequent_category,
-    })
-
-    gdf1["height"] = gdf1["height"].fillna(gdf1["block_id"].map(matched_block_attributes["height"]))
-    gdf1["age"] = gdf1["age"].fillna(gdf1["block_id"].map(matched_block_attributes["age"]))
-    gdf1["type"] = gdf1["type"].fillna(gdf1["block_id"].map(matched_block_attributes["type"]))
-    gdf1["residential_type"] = gdf1["residential_type"].fillna(gdf1["block_id"].map(matched_block_attributes["residential_type"]))
-
-    gdf1["filled_type"] = type_missings & gdf1["type"].notna()
-    gdf1["filled_height"] = height_missings & gdf1["height"].notna()
-    gdf1["filled_age"] = age_missings & gdf1["age"].notna()
-    gdf1["filled_residential_type"] = res_type_missing & gdf1["residential_type"].notna()
-
-    return gdf1
-
-
-def _fill_missing_attributes_by_intersection(
-    gdf1: gpd.GeoDataFrame,
-    gdf2: gpd.GeoDataFrame,
-    matching_pairs: pd.DataFrame
-) -> gpd.GeoDataFrame:
-    """
-    Fills missing attributes of existing buildings with weighted averages from intersecting, matching new buildings.
-
-    For numerical attributes, averages are weighted by intersection area.
-    For categorical attributes, the category with the largest cumulative intersecting area is chosen.
-    """
-    height_missings = gdf1["height"].isna()
-    age_missings = gdf1["age"].isna()
-    type_missings = gdf1["type"].isna()
-    res_type_missing = gdf1["residential_type"].isna()
-
-    # Focus only on buildings with missing attributes
-    gdf1_missing = gdf1[height_missings | age_missings | type_missings | res_type_missing]
-    gdf1_missing = gdf1_missing[["block_id", "geometry"]]
-
-    # Ensure consistent schema of input datasets
-    if "residential_type" not in gdf2.columns:
-        gdf2["residential_type"] = pd.NA
-
-    # Determine intersecting building pairs
-    intersections = gpd.overlay(gdf1_missing.reset_index(names="building_id"), gdf2, how="intersection")
-    intersections["area"] = intersections.geometry.area
-
-    # Only merge attributes between matching blocks
-    intersections_matching = intersections.merge(
-        matching_pairs,
-        how="inner",
-        left_on=["block_id_1", "block_id_2"],
-        right_on=["block_id_existing", "block_id_new"]
-    )
-
-    # Only fill attributes for buildings ≥50% intersected
-    inter_area = intersections_matching.groupby("building_id")["area"].sum()
-    valid_ids = inter_area[inter_area >= 0.5 * gdf1_missing.loc[inter_area.index]["geometry"].area].index
-    intersections_matching = intersections_matching[intersections_matching["building_id"].isin(valid_ids)]
-
-    # Caclulate average age and height weighted by intersection area
-    def weighted_avg(group, column):
-        return (group[column] * group["area"]).sum() / group["area"].sum()
-
-    # Choose building type with largest cumulative intersecting area
-    def most_dominant_category_by_area(group, column):
-        return group.groupby(column)["area"].sum().idxmax()
-
-    # Aggregate attributes of all matches
-    height_avg = intersections_matching[~intersections_matching["height"].isna()].groupby("building_id").apply(lambda g: weighted_avg(g, "height"))
-    age_avg = intersections_matching[~intersections_matching["age"].isna()].groupby("building_id").apply(lambda g: weighted_avg(g, "age"))
-    type_dominant = intersections_matching[~intersections_matching["type"].isna()].groupby("building_id").apply(most_dominant_category_by_area, column="type")
-    res_type_dominant = intersections_matching[~intersections_matching["residential_type"].isna()].groupby("building_id").apply(most_dominant_category_by_area, column="residential_type")
-
-    # Merge attributes
-    if not height_avg.empty:
-        gdf1["height"] = gdf1["height"].fillna(height_avg)
-    if not age_avg.empty:
-        gdf1["age"] = gdf1["age"].fillna(age_avg)
-    if not type_dominant.empty:
-        gdf1["type"] = gdf1["type"].fillna(type_dominant)
-    if not res_type_dominant.empty:
-        gdf1["residential_type"] = gdf1["residential_type"].fillna(res_type_dominant)
-
-    # Track filled attributes
-    if "filled_height" not in gdf1.columns:
-        gdf1["filled_height"] = pd.NA
-    if "filled_age" not in gdf1.columns:
-        gdf1["filled_age"] = pd.NA
-    if "filled_type" not in gdf1.columns:
-        gdf1["filled_type"] = pd.NA
-    if "filled_residential_type" not in gdf1.columns:
-        gdf1["filled_residential_type"] = pd.NA
-
-    gdf1.loc[height_missings & gdf1["height"].notna(), "filled_height"] = True
-    gdf1.loc[age_missings & gdf1["age"].notna(), "filled_age"] = True
-    gdf1.loc[type_missings & gdf1["type"].notna(), "filled_type"] = True
-    gdf1.loc[res_type_missing & gdf1["residential_type"].notna(), "filled_residential_type"] = True
-
-    return gdf1
 
 
 def _merge_attributes_by_intersection(
@@ -366,17 +236,6 @@ def _merge_attribute(
     gdf1[f"{attr}_unit_iou"] = unit_iou
 
     return gdf1
-
-
-def _most_frequent_category(s: pd.Series) -> str:
-    value_counts = s.value_counts()
-    if value_counts.empty:
-        return pd.NA
-
-    max_count = value_counts.max()
-    most_frequent = value_counts[value_counts == max_count].index[0]
-
-    return most_frequent
 
 
 def _block_iou(
