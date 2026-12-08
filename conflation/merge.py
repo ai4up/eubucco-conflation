@@ -15,11 +15,28 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
+def _weighted_mean(group: pd.DataFrame, column: str) -> float:
+    """Average weighted by intersection area."""
+    return (group[column] * group["area_int"]).sum() / group["area_int"].sum()
+
+
+def _dominant(group: pd.DataFrame, column: str) -> object:
+    """Value with the largest cumulative intersection area. Ties go to the first value in sort order."""
+    return group.groupby(column, observed=True)["area_int"].sum().idxmax()
+
+
+AGGREGATIONS = {
+    "weighted_mean": _weighted_mean,
+    "dominant": _dominant,
+}
+
+
 def block_wise_merge(
     existing_buildings: gpd.GeoDataFrame,
     new_buildings: gpd.GeoDataFrame,
     candidate_pairs: pd.DataFrame,
     attribute_mapping: bool,
+    attributes: dict[str, str],
 ) -> gpd.GeoDataFrame:
     """
     Merges existing and new buildings at the block level based on matching results.
@@ -44,7 +61,7 @@ def block_wise_merge(
     if attribute_mapping:
         matching_block_pairs = candidate_pairs[candidate_pairs["match"]][["block_id_existing", "block_id_new"]].drop_duplicates()
         existing_buildings["matching_confidence"] = existing_buildings["block_id"].map(_block_iou(existing_blocks, new_blocks, matching_block_pairs))
-        existing_buildings = _merge_attributes_by_intersection(existing_buildings, new_buildings, matching_block_pairs)
+        existing_buildings = _merge_attributes_by_intersection(existing_buildings, new_buildings, matching_block_pairs, attributes)
 
     # Block-wise spatial merge
     matched_blocks = candidate_pairs[candidate_pairs["match"]]["block_id_new"]
@@ -57,7 +74,8 @@ def block_wise_merge(
 def _merge_attributes_by_intersection(
     gdf1: gpd.GeoDataFrame,
     gdf2: gpd.GeoDataFrame,
-    matching_pairs: pd.DataFrame
+    matching_pairs: pd.DataFrame,
+    attributes: dict[str, str],
 ) -> gpd.GeoDataFrame:
     """
     Merges attributes from new buildings (gdf2) into existing buildings (gdf1)
@@ -68,9 +86,8 @@ def _merge_attributes_by_intersection(
     maximizes the intersection-over-union (IoU) with the existing building is used.
     This improves robustness to spatial noise and overlapping geometries.
 
-    Numerical attributes (e.g., height, age) are merged using intersection-area-weighted averages.
-    Categorical attributes (e.g., type) are assigned based on the most dominant category
-    by cumulative intersecting area.
+    The attributes to merge and how to aggregate them are given by `attributes`, which maps
+    column names to aggregation names (see AGGREGATIONS).
 
     For each attribute, the function also records:
       - Confidence scores based on IoU and intersection-over-area (IoA)
@@ -80,10 +97,12 @@ def _merge_attributes_by_intersection(
     gdf1_tmp["area"] = gdf1_tmp.area
 
     # Ensure consistent schema of input datasets
-    if "residential_type" not in gdf2.columns:
-        gdf2["residential_type"] = pd.NA
+    for attr in attributes:
+        if attr not in gdf2.columns:
+            logger.warning(f"Attribute '{attr}' not found in new dataset, treating it as missing.")
+            gdf2[attr] = pd.NA
 
-    gdf2_tmp = gdf2[["block_id", "geometry", "height", "age", "type", "residential_type"]].reset_index(names="building_id")
+    gdf2_tmp = gdf2[["block_id", "geometry", *attributes]].reset_index(names="building_id")
     gdf2_tmp["area"] = gdf2_tmp.area
 
     # Determine intersecting building pairs
@@ -99,18 +118,8 @@ def _merge_attributes_by_intersection(
         right_on=["block_id_existing", "block_id_new"]
     )
 
-    def weighted_avg(group, column):
-        """Calculate average age and height weighted by intersection area"""
-        return (group[column] * group["area_int"]).sum() / group["area_int"].sum()
-
-    def most_dominant_category_by_area(group, column):
-        """Choose building type with largest cumulative intersecting area"""
-        return group.groupby(column, observed=True)["area_int"].sum().idxmax()
-
-    gdf1 = _merge_attribute(gdf1, gdf2, intersections_matching, "height", weighted_avg)
-    gdf1 = _merge_attribute(gdf1, gdf2, intersections_matching, "age", weighted_avg)
-    gdf1 = _merge_attribute(gdf1, gdf2, intersections_matching, "type", most_dominant_category_by_area)
-    gdf1 = _merge_attribute(gdf1, gdf2, intersections_matching, "residential_type", most_dominant_category_by_area)
+    for attr, aggregation in attributes.items():
+        gdf1 = _merge_attribute(gdf1, gdf2, intersections_matching, attr, AGGREGATIONS[aggregation])
 
     return gdf1
 

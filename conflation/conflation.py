@@ -9,7 +9,7 @@ from conflation.pairs import determine_candidate_pairs
 from conflation.alignment import correct_local_shift
 from conflation.feateng import calculate_matching_features
 from conflation.prediction import predict_match
-from conflation.merge import block_wise_merge
+from conflation.merge import AGGREGATIONS, block_wise_merge
 from conflation.geoutil import deduplicate, generate_blocks, blocks_id_mapping, groupby_apply
 
 
@@ -28,10 +28,21 @@ def conflate(
     data_dirs_matching: list[str],
     data_dir_results: str,
     attribute_mapping: list[bool],
+    attributes: dict[str, str],
     h3_res: int,
     model_path: str,
     db_version: str,
 ) -> None:
+    """
+    Conflates the building datasets of a region, in order of priority.
+
+    attribute_mapping: For each dataset after the first, whether to merge its attributes into the existing buildings.
+    attributes: Attributes to merge, as column name -> aggregation (see AGGREGATIONS in merge.py).
+    """
+    unknown = set(attributes.values()) - set(AGGREGATIONS)
+    if unknown:
+        raise ValueError(f"Unknown aggregations: {sorted(unknown)}. Available: {list(AGGREGATIONS)}.")
+
     model_path = Path(model_path)
     data_dir_results = Path(data_dir_results)
     data_dir_results.mkdir(parents=True, exist_ok=True)
@@ -57,12 +68,11 @@ def conflate(
         new_data = gpd.read_parquet(new_data_path).set_index("id")
         new_data["dataset"] = name
         new_data = deduplicate(new_data, tolerance=0.25)
-        reference_data = conflate_pair(reference_data, new_data, h3_res, model_path, matching_path, mapping)
+        reference_data = conflate_pair(reference_data, new_data, h3_res, model_path, matching_path, mapping, attributes)
 
-        if mapping and 'height_merged' in reference_data.columns:
-            attr = ["height", "age", "type", "residential_type"]
+        if mapping:
             suffixes = ["source_ids", "merged", "confidence", "unit_iou", "unit_ioa"]
-            reference_data = reference_data.rename(columns={f"{attr}_{suffix}": f"{name}_{attr}_{suffix}" for attr, suffix in itertools.product(attr, suffixes)})
+            reference_data = reference_data.rename(columns={f"{attr}_{suffix}": f"{name}_{attr}_{suffix}" for attr, suffix in itertools.product(attributes, suffixes)})
             reference_data = reference_data.rename(columns={"matching_confidence": f"{name}_matching_confidence"})
 
     reference_data = _generate_unique_id(reference_data, db_version)
@@ -80,6 +90,7 @@ def conflate_pair(
     model_path: Path,
     matching_results_path: Path,
     attribute_mapping: bool,
+    attributes: dict[str, str],
 ) -> gpd.GeoDataFrame:
     logger.info("(1) Spatially aligning datasets...")
     gdf2["geometry"] = correct_local_shift(gdf1, gdf2.copy(), h3_res)
@@ -103,15 +114,14 @@ def conflate_pair(
 
 
     logger.info("(5) Merging data...")
-    conflated_buildings = block_wise_merge(gdf1, gdf2, pairs_w_pred, attribute_mapping)
+    conflated_buildings = block_wise_merge(gdf1, gdf2, pairs_w_pred, attribute_mapping, attributes)
     n_added_buildings = len(conflated_buildings) - len(gdf1)
     logger.info(f"Added buildings during conflation stage: +{n_added_buildings} ({n_added_buildings / len(gdf1):.2%})")
 
-    if attribute_mapping and 'height_merged' in conflated_buildings.columns:
-        logger.info(f"Added height information during conflation stage: +{conflated_buildings['height_merged'].notna().sum()} ({conflated_buildings['height_merged'].notna().mean():.2%})")
-        logger.info(f"Added age information during conflation stage: +{conflated_buildings['age_merged'].notna().sum()} ({conflated_buildings['age_merged'].notna().mean():.2%})")
-        logger.info(f"Added type information during conflation stage: +{conflated_buildings['type_merged'].notna().sum()} ({conflated_buildings['type_merged'].notna().mean():.2%})")
-        logger.info(f"Added residential type information during conflation stage: +{conflated_buildings['residential_type_merged'].notna().sum()} ({conflated_buildings['residential_type_merged'].notna().mean():.2%})")
+    if attribute_mapping:
+        for attr in attributes:
+            added = conflated_buildings[f"{attr}_merged"].notna()
+            logger.info(f"Added {attr} information during conflation stage: +{added.sum()} ({added.mean():.2%})")
 
     return conflated_buildings
 

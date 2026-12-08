@@ -8,6 +8,11 @@ data_dir_results:
   - /p/projects/eubucco/data/4-merged-dataset-ml
 attribute_mapping:
   - [true, true]
+attributes:
+  - height: weighted_mean
+    age: weighted_mean
+    type: dominant
+    residential_type: dominant
 model_path:
   - /p/projects/eubucco/data/models/xgboost-model-matching-eubucco-v1.json
 h3_res:

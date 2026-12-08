@@ -30,6 +30,7 @@ def test_conflation_e2e():
         data_dirs_matching=[matching_dir / 'osm', matching_dir / 'msft'],
         data_dir_results=out_dir,
         attribute_mapping=[True, True],
+        attributes={'height': 'weighted_mean', 'age': 'weighted_mean', 'type': 'dominant', 'residential_type': 'dominant'},
         h3_res=9,
         model_path=model_path,
         db_version='1.0,'

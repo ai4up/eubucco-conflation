@@ -29,11 +29,26 @@ conflate(
     data_dirs_matching=["/path/to/matching-fts-gov-osm", "/path/to/matching-fts-gov-osm-msft"],
     data_dir_results="/path/to/results",
     attribute_mapping=[True, True],
+    attributes={
+        "height": "weighted_mean",
+        "age": "weighted_mean",
+        "type": "dominant",
+        "residential_type": "dominant",
+    },
     h3_res=9,
     model_path="/path/to/model.json",
     db_version="1.0"
 )
 ```
+
+`attributes` defines which columns are merged and how the values of multiple matching buildings are aggregated:
+
+| Aggregation | Result |
+|---|---|
+| `weighted_mean` | Mean weighted by intersection area |
+| `dominant` | Value with the largest total intersection area |
+
+The original columns are left unchanged. Merged values are added as `<dataset>_<column>_merged`, along with their source IDs and confidence scores.
 
 ## Licensing
 Code in this repository is licensed under the MIT License (see [`LICENSE`](LICENSE)).
