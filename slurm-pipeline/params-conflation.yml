@@ -10,9 +10,12 @@ attribute_mapping:
   - [true, true]
 attributes:
   - height: weighted_mean
+    floors: weighted_mean
     age: weighted_mean
     type: dominant
     residential_type: dominant
+attribute_groups:
+  - type: [[residential], [commercial, industrial, agricultural, public, others]]
 model_path:
   - /p/projects/eubucco/data/models/xgboost-model-matching-eubucco-v1.json
 h3_res:

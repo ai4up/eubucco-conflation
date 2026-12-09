@@ -5,7 +5,7 @@ import numpy as np
 import pandas as pd
 import shapely
 
-from conflation.geoutil import generate_blocks, generate_blocks_from_ids, blocks_id_mapping, iou, dissolve_geometries_of_m_n_matches, groupby_apply
+from conflation.geoutil import generate_blocks, generate_blocks_from_ids, blocks_id_mapping, iou, groupby_apply
 
 logging.basicConfig(
     level=logging.INFO,
@@ -15,20 +15,42 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
-def _weighted_mean(group: pd.DataFrame, column: str) -> float:
+# Aggregations operate on all intersecting building pairs at once and return one value
+# per existing building, indexed by `building_id_1`.
+
+def _weighted_mean(mapping: pd.DataFrame, column: str) -> pd.Series:
     """Average weighted by intersection area."""
-    return (group[column] * group["area_int"]).sum() / group["area_int"].sum()
+    weighted = (mapping[column].astype(float) * mapping["area_int"]).groupby(mapping["building_id_1"]).sum()
+    return weighted / mapping.groupby("building_id_1")["area_int"].sum()
 
 
-def _dominant(group: pd.DataFrame, column: str) -> object:
+def _dominant(mapping: pd.DataFrame, column: str) -> pd.Series:
     """Value with the largest cumulative intersection area. Ties go to the first value in sort order."""
-    return group.groupby(column, observed=True)["area_int"].sum().idxmax()
+    area = mapping.groupby(["building_id_1", column], observed=True)["area_int"].sum().reset_index()
+    # Stable sort keeps the value order from groupby for ties
+    area = area.sort_values(["building_id_1", "area_int"], ascending=[True, False], kind="mergesort")
+    return area.drop_duplicates("building_id_1").set_index("building_id_1")[column]
 
 
 AGGREGATIONS = {
     "weighted_mean": _weighted_mean,
     "dominant": _dominant,
 }
+
+# Aggregations of numerical values report the range of source values as uncertainty,
+# all others the intersection over area of the sources sharing the merged (dominant) value.
+NUMERICAL_AGGREGATIONS = {"weighted_mean"}
+
+# Suffixes of the columns added per merged attribute
+MERGE_SUFFIXES = ["merged", "source_ids", "source_values", "confidence", "confidence_group", "confidence_lower", "confidence_upper"]
+
+
+def _merge_suffixes(aggregation: str, grouped: bool = False) -> list[str]:
+    if aggregation in NUMERICAL_AGGREGATIONS:
+        uncertainty = ["confidence_lower", "confidence_upper"]
+    else:
+        uncertainty = ["confidence", "confidence_group"] if grouped else ["confidence"]
+    return ["merged", "source_ids", "source_values", *uncertainty]
 
 
 def block_wise_merge(
@@ -37,6 +59,7 @@ def block_wise_merge(
     candidate_pairs: pd.DataFrame,
     attribute_mapping: bool,
     attributes: dict[str, str],
+    attribute_groups: dict[str, list[list]] | None = None,
 ) -> gpd.GeoDataFrame:
     """
     Merges existing and new buildings at the block level based on matching results.
@@ -61,7 +84,7 @@ def block_wise_merge(
     if attribute_mapping:
         matching_block_pairs = candidate_pairs[candidate_pairs["match"]][["block_id_existing", "block_id_new"]].drop_duplicates()
         existing_buildings["matching_confidence"] = existing_buildings["block_id"].map(_block_iou(existing_blocks, new_blocks, matching_block_pairs))
-        existing_buildings = _merge_attributes_by_intersection(existing_buildings, new_buildings, matching_block_pairs, attributes)
+        existing_buildings = _merge_attributes_by_intersection(existing_buildings, new_buildings, matching_block_pairs, attributes, attribute_groups)
 
     # Block-wise spatial merge
     matched_blocks = candidate_pairs[candidate_pairs["match"]]["block_id_new"]
@@ -76,6 +99,7 @@ def _merge_attributes_by_intersection(
     gdf2: gpd.GeoDataFrame,
     matching_pairs: pd.DataFrame,
     attributes: dict[str, str],
+    attribute_groups: dict[str, list[list]] | None = None,
 ) -> gpd.GeoDataFrame:
     """
     Merges attributes from new buildings (gdf2) into existing buildings (gdf1)
@@ -90,9 +114,17 @@ def _merge_attributes_by_intersection(
     column names to aggregation names (see AGGREGATIONS).
 
     For each attribute, the function also records:
-      - Confidence scores based on IoU and intersection-over-area (IoA)
-      - A list of contributing source building IDs
+      - The IDs and values of the contributing source buildings
+      - The uncertainty of the merged value: for numerical aggregations, the range of
+        source values (`confidence_lower`, `confidence_upper`); otherwise, the
+        intersection over area of the existing building and the source buildings that
+        share the merged value (`confidence`)
+      - For attributes in `attribute_groups`, which maps column names to lists of disjoint
+        value groups: the intersection over area of the source buildings whose value is in
+        the same group as the merged value (`confidence_group`). Values not listed form a
+        group of their own.
     """
+    attribute_groups = attribute_groups or {}
     gdf1_tmp = gdf1[["block_id", "geometry"]].reset_index(names="building_id")
     gdf1_tmp["area"] = gdf1_tmp.area
 
@@ -119,17 +151,17 @@ def _merge_attributes_by_intersection(
     )
 
     for attr, aggregation in attributes.items():
-        gdf1 = _merge_attribute(gdf1, gdf2, intersections_matching, attr, AGGREGATIONS[aggregation])
+        gdf1 = _merge_attribute(gdf1, intersections_matching, attr, aggregation, attribute_groups.get(attr))
 
     return gdf1
 
 
 def _merge_attribute(
     gdf1: gpd.GeoDataFrame,
-    gdf2: gpd.GeoDataFrame,
     mapping: pd.DataFrame,
     attr: str,
-    agg_func: callable
+    aggregation: str,
+    groups: list[list] | None = None,
 ) -> gpd.GeoDataFrame:
     def _argmax_iou(mapping: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
         """
@@ -184,67 +216,51 @@ def _merge_attribute(
 
         return m[keep]
 
-    def _group_ioa_and_iou(
-        mapping: gpd.GeoDataFrame,
-        gdf1: gpd.GeoDataFrame,
-        gdf2: gpd.GeoDataFrame,
-    ) -> tuple:
-        """
-        Returns the intersection-over-area (IoA) and the intersection-over-union (IoU) of the group.
-        Robust to overlapping polygons.
-        """
-        # Union of the intersection geometries per existing building -> numerator
-        intersection_union = mapping.dissolve(by="building_id_1").geometry
-        numerator_area = intersection_union.area
-
-        # unit_ioa = numerator / existing building area
-        existing_area = gdf1.geometry.area
-        unit_ioa = numerator_area / numerator_area.index.map(existing_area)
-
-        # unit_iou denominator = area of union(existing building + all matched new).
-        # Dissolve the matched new geometries per existing building,
-        # then union each group's new-geometry with its existing geometry elementwise.
-        new_geoms = gdf2.geometry
-        matched_new = gpd.GeoDataFrame(
-            {"building_id_1": mapping["building_id_1"].to_numpy()},
-            geometry=gpd.GeoSeries(mapping["building_id_2"].map(new_geoms).to_numpy(), crs=gdf1.crs),
-            crs=gdf1.crs,
-        )
-        new_union = matched_new.dissolve(by="building_id_1").geometry
-
-        existing_for_groups = gpd.GeoSeries(
-            [gdf1.geometry.loc[i] for i in new_union.index], index=new_union.index, crs=gdf1.crs
-        )
-        denom_union = existing_for_groups.union(new_union, align=True)
-        unit_iou = numerator_area / denom_union.area
-
-        return unit_ioa, unit_iou
-
     logger.info(f"Merging attribute '{attr}'...")
 
     mapping = mapping[~mapping[attr].isna()]
 
     if mapping.empty:
-        for suffix in ["source_ids", "merged", "confidence", "unit_ioa", "unit_iou"]:
+        for suffix in _merge_suffixes(aggregation, grouped=groups is not None):
             gdf1[f"{attr}_{suffix}"] = pd.NA
         return gdf1
 
     # Only consider intersecting buildings that increase the IoU
     mapping = _argmax_iou(mapping)
 
-    # Dissolve geometries of m:n matches
-    aggregated_matches = dissolve_geometries_of_m_n_matches(mapping, gdf1, gdf2)
-    aggregated_matches["iou"] = iou(aggregated_matches["geometry_1"], aggregated_matches["geometry_2"])
+    merged = AGGREGATIONS[aggregation](mapping, attr)
+    by_building = mapping.groupby("building_id_1")
 
-    # (1) Aggregate attributes, (2) track source IDs, and (3) calculate confidence scores
-    gdf1[f"{attr}_merged"] = mapping.groupby("building_id_1").apply(lambda g: agg_func(g, attr))
-    gdf1[f"{attr}_source_ids"] = mapping.groupby("building_id_1")["building_id_2"].apply(list)
-    gdf1[f"{attr}_confidence"] = aggregated_matches[["ids_1", "iou"]].explode("ids_1").set_index("ids_1")["iou"]
-    unit_ioa, unit_iou = _group_ioa_and_iou(mapping, gdf1, gdf2)
-    gdf1[f"{attr}_unit_ioa"] = unit_ioa
-    gdf1[f"{attr}_unit_iou"] = unit_iou
+    gdf1[f"{attr}_merged"] = merged
+    gdf1[f"{attr}_source_ids"] = by_building["building_id_2"].agg(list)
+    gdf1[f"{attr}_source_values"] = by_building[attr].agg(list)
+
+    if aggregation in NUMERICAL_AGGREGATIONS:
+        gdf1[f"{attr}_confidence_lower"] = by_building[attr].min()
+        gdf1[f"{attr}_confidence_upper"] = by_building[attr].max()
+    else:
+        values = mapping[attr].astype(object)
+        merged_values = mapping["building_id_1"].map(merged).astype(object)
+        gdf1[f"{attr}_confidence"] = _ioa_of_sources(mapping, values == merged_values)
+
+        if groups is not None:
+            # Represent each group by its first value; values not listed represent themselves
+            representative = {value: group[0] for group in groups for value in group}
+            source_groups = values.map(representative).fillna(values)
+            merged_groups = merged_values.map(representative).fillna(merged_values)
+            gdf1[f"{attr}_confidence_group"] = _ioa_of_sources(mapping, source_groups == merged_groups)
 
     return gdf1
+
+
+def _ioa_of_sources(mapping: pd.DataFrame, selected: pd.Series) -> pd.Series:
+    """
+    Intersection over area of each existing building and its selected source buildings.
+    Source buildings are deduplicated and hence assumed not to overlap, so the area of the
+    union of their intersections equals the sum; clipping guards against residual overlaps.
+    """
+    ioa = (mapping["area_int"] / mapping["area_1"])[selected]
+    return ioa.groupby(mapping["building_id_1"][selected]).sum().clip(upper=1.0)
 
 
 def _block_iou(

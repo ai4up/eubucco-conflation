@@ -31,9 +31,13 @@ conflate(
     attribute_mapping=[True, True],
     attributes={
         "height": "weighted_mean",
+        "floors": "weighted_mean",
         "age": "weighted_mean",
         "type": "dominant",
         "residential_type": "dominant",
+    },
+    attribute_groups={
+        "type": [["residential"], ["commercial", "industrial", "agricultural", "public", "others"]],
     },
     h3_res=9,
     model_path="/path/to/model.json",
@@ -48,7 +52,12 @@ conflate(
 | `weighted_mean` | Mean weighted by intersection area |
 | `dominant` | Value with the largest total intersection area |
 
-The original columns are left unchanged. Merged values are added as `<dataset>_<column>_merged`, along with their source IDs and confidence scores.
+The original columns are left unchanged. Merged values are added as `<dataset>_<column>_merged`, along with the IDs (`_source_ids`) and values (`_source_values`) of the contributing buildings and the uncertainty of the merged value:
+
+- `weighted_mean`: range of the source values (`_confidence_lower`, `_confidence_upper`)
+- `dominant`: share of the building's area covered by sources with the dominant value (`_confidence`)
+
+`attribute_groups` optionally groups the values of `dominant` attributes, e.g. into residential and non-residential types. The merged value stays the dominant value; additionally, `_confidence_group` reports the share of the building's area covered by sources whose value is in the same group as the merged value. Values not listed in any group form a group of their own.
 
 ## Licensing
 Code in this repository is licensed under the MIT License (see [`LICENSE`](LICENSE)).
