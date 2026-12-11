@@ -1,58 +1,59 @@
 from pathlib import Path
-import os
-import glob
 
-from conflation.conflation import conflate, conflate_gov_osm_msft
+import geopandas as gpd
+import pytest
 
-def test_conflation_e2e():
-    """
-    Test the end-to-end conflation process.
-    """
-    region_id = 'ES630-88391aa985fffff'
-    model_path = Path('data', 'train', 'xgboost-model-eubucco-v1.json')
-    test_dir = Path('data', 'conflation-test-regions')
-    gov_dir = test_dir / 'gov'
-    osm_dir = test_dir / 'osm'
-    msft_dir = test_dir / 'msft'
-    matching_dir = test_dir / 'matching'
-    out_dir = test_dir / 'merged'
+from conflation.conflation import conflate
 
-    # Remove matching_dir and result files for region
-    for dir_path in [out_dir]:
-        files = glob.glob(os.path.join(dir_path, "**", f"{region_id}.parquet"), recursive=True)
-        for file in files:
-            os.remove(file)
-    
-    conflate_gov_osm_msft(
-        region_id=region_id,
-        gov_dir=gov_dir,
-        osm_dir=osm_dir,
-        msft_dir=msft_dir,
-        matching_dir=matching_dir,
-        out_dir=out_dir,
-        h3_res=9,
-        model_path=model_path,
-        db_version='1.0,'
-    )
+DATA_DIR = Path(__file__).parent.parent / "data"
+REGION_ID = "ES630-88391aa985fffff"
 
-    # Remove matching_dir and result files for region
-    for dir_path in [out_dir]:
-        files = glob.glob(os.path.join(dir_path, "**", f"{region_id}.parquet"), recursive=True)
-        for file in files:
-            os.remove(file)
 
+def _conflate(out_dir: Path, attributes: dict[str, str]) -> gpd.GeoDataFrame:
+    # OSM comes first, as only the gov buildings have attributes to merge in the test region
+    datasets = ["osm", "gov", "msft"]
     conflate(
-        datasets=['gov', 'osm', 'msft'],
-        region_id=region_id,
-        data_dirs_input=[gov_dir, osm_dir, msft_dir],
-        data_dirs_matching=[matching_dir / 'osm', matching_dir / 'msft'],
-        data_dir_results=out_dir,
+        datasets=datasets,
+        region_id=REGION_ID,
+        data_dirs_input=[DATA_DIR / "conflation-test-regions" / name for name in datasets],
+        data_dirs_matching=[out_dir / "matching-gov", out_dir / "matching-msft"],
+        data_dir_results=out_dir / "merged",
         attribute_mapping=[True, True],
+        attributes=attributes,
         h3_res=9,
-        model_path=model_path,
-        db_version='1.0,'
+        model_path=DATA_DIR / "train" / "xgboost-model-eubucco-v1.json",
+        db_version="1.0",
     )
+    return gpd.read_parquet(out_dir / "merged" / f"{REGION_ID}.parquet")
 
 
-if __name__ == "__main__":
-    test_conflation_e2e()
+def test_conflation_e2e(tmp_path):
+    attributes = {
+        "height": "weighted_mean",
+        "age": "dominant",
+        "type": "dominant",
+        "floors": "dominant",
+        "roof_type": "dominant",  # not available in any dataset
+    }
+
+    result = _conflate(tmp_path, attributes)
+
+    for dataset in ["gov", "msft"]:
+        for attr in attributes:
+            for suffix in ["merged", "source_ids", "confidence", "unit_ioa", "unit_iou"]:
+                assert f"{dataset}_{attr}_{suffix}" in result.columns
+
+    for attr in ["height", "age", "type", "floors"]:
+        assert result[f"gov_{attr}_merged"].notna().any()
+    assert result["gov_roof_type_merged"].isna().all()
+
+    # Attributes that are not configured are not merged
+    assert "gov_residential_type_merged" not in result.columns
+
+    years = result["gov_age_merged"].dropna()
+    assert (years % 1 == 0).all()
+
+
+def test_unknown_aggregation_raises(tmp_path):
+    with pytest.raises(ValueError, match="Unknown aggregations: .*'median'"):
+        _conflate(tmp_path, {"height": "median"})
