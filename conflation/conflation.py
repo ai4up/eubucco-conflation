@@ -4,6 +4,8 @@ import itertools
 
 import geopandas as gpd
 import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
 
 from conflation.pairs import determine_candidate_pairs
 from conflation.alignment import correct_local_shift
@@ -51,6 +53,8 @@ def conflate(
     if results_path.exists():
         logger.info(f"Conflated data already exists for {region_id}, skipping.")
         return
+
+    _check_column_types(region_id, datasets, data_dirs_input)
 
     ref_index, reference_data = _get_first_existing_parquet(region_id, data_dirs_input)
     reference_data["dataset"] = datasets[ref_index]
@@ -143,6 +147,42 @@ def _generate_block_id(gdf: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
     gdf["block_id"] = gdf.index.map(block_mapping)
 
     return gdf
+
+
+def _check_column_types(region_id: str, datasets: list[str], data_dirs: list[str]) -> None:
+    """
+    Raises an error if a column has conflicting types (e.g. number and text) across datasets.
+    Otherwise, the conflated data could not be written to parquet after all computations are done.
+    """
+    paths = {name: Path(data_dir, f"{region_id}.parquet") for name, data_dir in zip(datasets, data_dirs)}
+    paths = {name: path for name, path in paths.items() if path.exists()}
+    types = {name: {field.name: _type_family(field.type) for field in pq.read_schema(path)} for name, path in paths.items()}
+
+    conflicts = []
+    for column in sorted(set().union(*types.values())):
+        families = {name: columns[column] for name, columns in types.items() if column in columns}
+        if len(set(families.values())) > 1:
+            # Empty columns are compatible with any type
+            families = {name: family for name, family in families.items() if not _is_empty(paths[name], column)}
+        if len(set(families.values())) > 1:
+            conflicts.append(f"{column}: {families}")
+
+    if conflicts:
+        raise ValueError("Columns with conflicting types across datasets:\n" + "\n".join(conflicts))
+
+
+def _type_family(dtype: pa.DataType) -> str:
+    """Groups types that can be combined in one column, ignoring e.g. precision, string size and categoricals."""
+    if pa.types.is_dictionary(dtype):
+        dtype = dtype.value_type
+    if pa.types.is_integer(dtype) or pa.types.is_floating(dtype) or pa.types.is_boolean(dtype):
+        return "number"
+    return str(dtype).split("<")[0].split("[")[0].removeprefix("large_")
+
+
+def _is_empty(path: Path, column: str) -> bool:
+    values = pq.read_table(path, columns=[column])[column]
+    return values.null_count == len(values)
 
 
 def _get_first_existing_parquet(region_id: str, data_dirs: list[str]) -> tuple[int, gpd.GeoDataFrame]:
