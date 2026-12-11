@@ -11,7 +11,7 @@ from conflation.pairs import determine_candidate_pairs
 from conflation.alignment import correct_local_shift
 from conflation.feateng import calculate_matching_features
 from conflation.prediction import predict_match
-from conflation.merge import AGGREGATIONS, block_wise_merge
+from conflation.merge import AGGREGATIONS, MERGE_SUFFIXES, NUMERICAL_AGGREGATIONS, block_wise_merge
 from conflation.geoutil import deduplicate, generate_blocks, blocks_id_mapping, groupby_apply
 
 
@@ -34,16 +34,18 @@ def conflate(
     h3_res: int,
     model_path: str,
     db_version: str,
+    attribute_groups: dict[str, list[list]] | None = None,
 ) -> None:
     """
     Conflates the building datasets of a region, in order of priority.
 
     attribute_mapping: For each dataset after the first, whether to merge its attributes into the existing buildings.
     attributes: Attributes to merge, as column name -> aggregation (see AGGREGATIONS in merge.py).
+    attribute_groups: Optional groups of values per categorical attribute, as column name -> list of disjoint
+        value groups. For each, the share of the building covered by sources in the merged value's group is reported.
     """
-    unknown = set(attributes.values()) - set(AGGREGATIONS)
-    if unknown:
-        raise ValueError(f"Unknown aggregations: {sorted(unknown)}. Available: {list(AGGREGATIONS)}.")
+    attribute_groups = attribute_groups or {}
+    _validate_attributes(attributes, attribute_groups)
 
     model_path = Path(model_path)
     data_dir_results = Path(data_dir_results)
@@ -72,11 +74,10 @@ def conflate(
         new_data = gpd.read_parquet(new_data_path).set_index("id")
         new_data["dataset"] = name
         new_data = deduplicate(new_data, tolerance=0.25)
-        reference_data = conflate_pair(reference_data, new_data, h3_res, model_path, matching_path, mapping, attributes)
+        reference_data = conflate_pair(reference_data, new_data, h3_res, model_path, matching_path, mapping, attributes, attribute_groups)
 
         if mapping:
-            suffixes = ["source_ids", "merged", "confidence", "unit_iou", "unit_ioa"]
-            reference_data = reference_data.rename(columns={f"{attr}_{suffix}": f"{name}_{attr}_{suffix}" for attr, suffix in itertools.product(attributes, suffixes)})
+            reference_data = reference_data.rename(columns={f"{attr}_{suffix}": f"{name}_{attr}_{suffix}" for attr, suffix in itertools.product(attributes, MERGE_SUFFIXES)})
             reference_data = reference_data.rename(columns={"matching_confidence": f"{name}_matching_confidence"})
 
     reference_data = _generate_unique_id(reference_data, db_version)
@@ -87,6 +88,19 @@ def conflate(
     reference_data.to_parquet(results_path)
 
 
+def _validate_attributes(attributes: dict[str, str], attribute_groups: dict[str, list[list]]) -> None:
+    unknown = set(attributes.values()) - set(AGGREGATIONS)
+    if unknown:
+        raise ValueError(f"Unknown aggregations: {sorted(unknown)}. Available: {list(AGGREGATIONS)}.")
+
+    for attr, groups in attribute_groups.items():
+        if attributes.get(attr) not in AGGREGATIONS or attributes[attr] in NUMERICAL_AGGREGATIONS:
+            raise ValueError(f"Groups are only supported for merged categorical attributes, not for '{attr}'.")
+        values = [value for group in groups for value in group]
+        if len(values) != len(set(values)):
+            raise ValueError(f"Groups of '{attr}' are not disjoint.")
+
+
 def conflate_pair(
     gdf1: gpd.GeoDataFrame,
     gdf2: gpd.GeoDataFrame,
@@ -95,6 +109,7 @@ def conflate_pair(
     matching_results_path: Path,
     attribute_mapping: bool,
     attributes: dict[str, str],
+    attribute_groups: dict[str, list[list]] | None = None,
 ) -> gpd.GeoDataFrame:
     logger.info("(1) Spatially aligning datasets...")
     gdf2["geometry"] = correct_local_shift(gdf1, gdf2.copy(), h3_res)
@@ -118,7 +133,7 @@ def conflate_pair(
 
 
     logger.info("(5) Merging data...")
-    conflated_buildings = block_wise_merge(gdf1, gdf2, pairs_w_pred, attribute_mapping, attributes)
+    conflated_buildings = block_wise_merge(gdf1, gdf2, pairs_w_pred, attribute_mapping, attributes, attribute_groups)
     n_added_buildings = len(conflated_buildings) - len(gdf1)
     logger.info(f"Added buildings during conflation stage: +{n_added_buildings} ({n_added_buildings / len(gdf1):.2%})")
 
