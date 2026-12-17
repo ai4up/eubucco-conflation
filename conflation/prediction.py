@@ -11,11 +11,13 @@ HYPERPARAMETERS = {
 }
 
 
-def predict_match(model_path: str, candidate_pairs: pd.DataFrame) -> pd.DataFrame:
+def predict_match(model_path: str, candidate_pairs: pd.DataFrame, n_jobs: int | None = None) -> pd.DataFrame:
     """
     Predicts whether pairs of geometries match using a pre-trained XGBoost model.
+
+    n_jobs: XGBoost threads (None: XGBoost's default, all available).
     """
-    model = xgb.XGBClassifier(random_state=42, **HYPERPARAMETERS, **XGBOOST_PARAMS)
+    model = xgb.XGBClassifier(random_state=42, n_jobs=n_jobs, **HYPERPARAMETERS, **XGBOOST_PARAMS)
     model.load_model(model_path)
 
     fts = model.get_booster().feature_names

@@ -9,7 +9,7 @@ DATA_DIR = Path(__file__).parent.parent / "data"
 REGION_ID = "ES630-88391aa985fffff"
 
 
-def _conflate(out_dir: Path, attributes: dict[str, str]) -> gpd.GeoDataFrame:
+def _conflate(out_dir: Path, attributes: dict[str, str], **kwargs) -> gpd.GeoDataFrame:
     # OSM comes first, as only the gov buildings have attributes to merge in the test region
     datasets = ["osm", "gov", "msft"]
     conflate(
@@ -23,6 +23,7 @@ def _conflate(out_dir: Path, attributes: dict[str, str]) -> gpd.GeoDataFrame:
         h3_res=9,
         model_path=DATA_DIR / "train" / "xgboost-model-eubucco-v1.json",
         db_version="1.0",
+        **kwargs,
     )
     return gpd.read_parquet(out_dir / "merged" / f"{REGION_ID}.parquet")
 
@@ -57,3 +58,19 @@ def test_conflation_e2e(tmp_path):
 def test_unknown_aggregation_raises(tmp_path):
     with pytest.raises(ValueError, match="Unknown aggregations: .*'median'"):
         _conflate(tmp_path, {"height": "median"})
+
+
+def test_n_jobs_does_not_change_the_result(tmp_path):
+    attributes = {"height": "weighted_mean", "type": "dominant"}
+    one = _conflate(tmp_path / "one", attributes, n_jobs=1)
+    three = _conflate(tmp_path / "three", attributes, n_jobs=3)
+
+    cols = [c for c in one.columns if c.endswith(("_merged", "_source_ids"))] + ["id_source", "dataset"]
+    assert cols
+    assert one[cols].astype(str).equals(three[cols].astype(str))
+
+
+@pytest.mark.parametrize("n_jobs", [0, -1, 2.0])
+def test_invalid_n_jobs_raises(tmp_path, n_jobs):
+    with pytest.raises(ValueError, match="n_jobs must be a positive integer"):
+        _conflate(tmp_path, {"height": "weighted_mean"}, n_jobs=n_jobs)
