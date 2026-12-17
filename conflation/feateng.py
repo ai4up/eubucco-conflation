@@ -36,7 +36,8 @@ logger = logging.getLogger(__name__)
 def calculate_matching_features(
     existing_buildings: gpd.GeoDataFrame,
     new_buildings: gpd.GeoDataFrame,
-    candidate_pairs: pd.DataFrame
+    candidate_pairs: pd.DataFrame,
+    n_jobs: int = 8,
 ) -> gpd.GeoDataFrame:
     logger.info("Preprocessing geometry...")
     existing_buildings.geometry = preprocess_geometry(existing_buildings.geometry)
@@ -63,8 +64,8 @@ def calculate_matching_features(
     avg_fts = (new_fts + existing_fts) / 2
 
     logger.info("Calculating similarity characteristics...")
-    bldg_similarities = _parallel_similarity_features(candidate_pairs["geometry_new"], candidate_pairs["geometry_existing"], 8, "processes")
-    block_similarities = _parallel_similarity_features(candidate_pairs["block_geometry_new"], candidate_pairs["block_geometry_existing"], 8, "processes")
+    bldg_similarities = _parallel_similarity_features(candidate_pairs["geometry_new"], candidate_pairs["geometry_existing"], n_jobs, "processes")
+    block_similarities = _parallel_similarity_features(candidate_pairs["block_geometry_new"], candidate_pairs["block_geometry_existing"], n_jobs, "processes")
     bldg_diff = _percentage_diff(new_fts, existing_fts)
 
     logger.info("Joining characteristics...")

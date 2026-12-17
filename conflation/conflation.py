@@ -34,16 +34,21 @@ def conflate(
     h3_res: int,
     model_path: str,
     db_version: str,
+    n_jobs: int = 8,
 ) -> None:
     """
     Conflates the building datasets of a region, in order of priority.
 
     attribute_mapping: For each dataset after the first, whether to merge its attributes into the existing buildings.
     attributes: Attributes to merge, as column name -> aggregation (see AGGREGATIONS in merge.py).
+    n_jobs: Parallel jobs within the region: worker processes for the similarity features and
+        threads for the match prediction. Lower it when running many regions at once.
     """
     unknown = set(attributes.values()) - set(AGGREGATIONS)
     if unknown:
         raise ValueError(f"Unknown aggregations: {sorted(unknown)}. Available: {list(AGGREGATIONS)}.")
+    if not isinstance(n_jobs, int) or n_jobs < 1:
+        raise ValueError(f"n_jobs must be a positive integer, got {n_jobs!r}.")
 
     model_path = Path(model_path)
     data_dir_results = Path(data_dir_results)
@@ -72,7 +77,7 @@ def conflate(
         new_data = gpd.read_parquet(new_data_path).set_index("id")
         new_data["dataset"] = name
         new_data = deduplicate(new_data, tolerance=0.25)
-        reference_data = conflate_pair(reference_data, new_data, h3_res, model_path, matching_path, mapping, attributes)
+        reference_data = conflate_pair(reference_data, new_data, h3_res, model_path, matching_path, mapping, attributes, n_jobs)
 
         if mapping:
             suffixes = ["source_ids", "merged", "confidence", "unit_iou", "unit_ioa"]
@@ -95,6 +100,7 @@ def conflate_pair(
     matching_results_path: Path,
     attribute_mapping: bool,
     attributes: dict[str, str],
+    n_jobs: int = 8,
 ) -> gpd.GeoDataFrame:
     logger.info("(1) Spatially aligning datasets...")
     gdf2["geometry"] = correct_local_shift(gdf1, gdf2.copy(), h3_res)
@@ -109,10 +115,10 @@ def conflate_pair(
         logger.info(f"Number of candidate pairs: {len(pairs)}")
 
         logger.info("(3) Calculating matching features...")
-        pairs_w_fts = calculate_matching_features(gdf1, gdf2, pairs)
+        pairs_w_fts = calculate_matching_features(gdf1, gdf2, pairs, n_jobs)
 
         logger.info("(4) Estimating matching relationships...")
-        pairs_w_pred = predict_match(model_path, pairs_w_fts)
+        pairs_w_pred = predict_match(model_path, pairs_w_fts, n_jobs)
         pairs_w_pred.to_parquet(matching_results_path, index=False)
         logger.info(f"Share of matching pairs: {pairs_w_pred['match'].mean():.2%}")
 
