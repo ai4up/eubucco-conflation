@@ -1,3 +1,5 @@
+import json
+
 import geopandas as gpd
 import pandas as pd
 import pytest
@@ -47,3 +49,34 @@ def test_merge_attributes_by_intersection():
     # Attributes missing from the new dataset result in empty columns
     for suffix in ["merged", "source_ids", "confidence", "unit_ioa", "unit_iou"]:
         assert pd.isna(merged[f"status_{suffix}"])
+
+
+def test_collect_keeps_every_value_by_source_id():
+    group = pd.DataFrame({
+        "building_id_2": ["n1", "n2"],
+        "value": ['{"height": {"raw": 7.2}}', "not json"],
+        "area_int": [60, 40],
+    })
+
+    assert json.loads(AGGREGATIONS["collect"](group, "value")) == {
+        "n1": {"height": {"raw": 7.2}},  # JSON text is nested, not escaped
+        "n2": "not json",
+    }
+
+
+def test_merge_attributes_by_intersection_collects_json():
+    existing = gpd.GeoDataFrame(
+        {"block_id": ["block_e"], "provenance": ['{"own": 1}']},
+        index=["e1"], geometry=[box(0, 0, 10, 10)], crs="EPSG:3035",
+    )
+    new = gpd.GeoDataFrame(
+        {"block_id": ["block_n", "block_n"], "provenance": ['{"tag": "a"}', None]},
+        index=["n1", "n2"], geometry=[box(0, 0, 6, 10), box(6, 0, 10, 10)], crs="EPSG:3035",
+    )
+    matching_blocks = pd.DataFrame({"block_id_existing": ["block_e"], "block_id_new": ["block_n"]})
+
+    merged = _merge_attributes_by_intersection(existing, new, matching_blocks, {"provenance": "collect"}).loc["e1"]
+
+    assert merged["provenance"] == '{"own": 1}'  # original value is not overwritten
+    assert json.loads(merged["provenance_merged"]) == {"n1": {"tag": "a"}}  # buildings without a value are ignored
+    assert merged["provenance_source_ids"] == ["n1"]

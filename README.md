@@ -47,6 +47,7 @@ conflate(
 |---|---|
 | `weighted_mean` | Mean weighted by intersection area |
 | `dominant` | Value with the largest total intersection area |
+| `collect` | All values as a JSON object `{source id: value}`; JSON text is nested (e.g. provenance) |
 
 The original columns are left unchanged. Merged values are added as `<dataset>_<column>_merged`, along with their source IDs and confidence scores.
 
