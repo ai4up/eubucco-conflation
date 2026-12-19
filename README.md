@@ -47,8 +47,11 @@ conflate(
 |---|---|
 | `weighted_mean` | Mean weighted by intersection area |
 | `dominant` | Value with the largest total intersection area |
+| `collect` | All values as a JSON object `{source id: value}`; JSON text is nested (e.g. provenance) |
 
 The original columns are left unchanged. Merged values are added as `<dataset>_<column>_merged`, along with their source IDs and confidence scores.
+
+`n_jobs` (optional, default 8) sets the parallel jobs within one region: the worker processes for the similarity features and the threads for the match prediction. When many regions run at once (e.g. one job per region on a cluster), lower it so that regions × `n_jobs` stays within the available cores.
 
 ## Licensing
 Code in this repository is licensed under the MIT License (see [`LICENSE`](LICENSE)).

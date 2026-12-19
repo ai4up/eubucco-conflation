@@ -1,3 +1,4 @@
+import json
 import logging
 
 import geopandas as gpd
@@ -25,9 +26,24 @@ def _dominant(group: pd.DataFrame, column: str) -> object:
     return group.groupby(column, observed=True)["area_int"].sum().idxmax()
 
 
+def _collect(group: pd.DataFrame, column: str) -> str:
+    """All values as a JSON object {source building id: value}; JSON text values are nested, not escaped.
+
+    For columns that cannot be averaged or voted on, such as provenance or extra-attribute JSON.
+    """
+    def load(value: object) -> object:
+        try:
+            return json.loads(value)
+        except (TypeError, ValueError):
+            return value
+
+    return json.dumps({str(i): load(v) for i, v in zip(group["building_id_2"], group[column])}, default=str)
+
+
 AGGREGATIONS = {
     "weighted_mean": _weighted_mean,
     "dominant": _dominant,
+    "collect": _collect,
 }
 
 
